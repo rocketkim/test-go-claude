@@ -1,293 +1,233 @@
 package main
 
 import (
-	"bufio"
-	"context"
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/creack/pty"
+	"golang.org/x/term"
 )
 
+type ProxyState struct {
+	ptmx            *os.File
+	oldTermState    *term.State
+	outputBuffer    *bytes.Buffer
+	bufferMutex     sync.Mutex
+	inPermPrompt    bool
+	permPromptLines []string
+}
+
 func main() {
-	if err := runClaudeCodeCLI(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	proxy := &ProxyState{
+		outputBuffer: bytes.NewBuffer(nil),
+	}
+	
+	if err := proxy.run(); err != nil {
+		log.Fatalf("Error: %v", err)
 	}
 }
 
-func runClaudeCodeCLI() error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func (p *ProxyState) run() error {
+	// Create command
+	c := exec.Command("claude")
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	// Start the command with a pty
+	var err error
+	p.ptmx, err = pty.Start(c)
+	if err != nil {
+		return fmt.Errorf("failed to start pty: %w", err)
+	}
+	defer func() { _ = p.ptmx.Close() }()
 
+	// Handle pty size
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGWINCH)
 	go func() {
-		<-sigChan
-		fmt.Println("\nReceived interrupt signal, shutting down...")
-		cancel()
-	}()
-
-
-	fmt.Println("Claude Code CLI Runner - Enter your prompts below:")
-	fmt.Println("Type 'exit' or 'quit' to exit, Ctrl+C to force quit")
-	fmt.Println("----------------------------------------")
-
-	// Handle user input
-	go func() {
-		scanner := bufio.NewScanner(os.Stdin)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				fmt.Print("\n> ")
-				if !scanner.Scan() {
-					if scanner.Err() != nil {
-						fmt.Fprintf(os.Stderr, "Error reading input: %v\n", scanner.Err())
-					}
-					return
-				}
-				
-				input := strings.TrimSpace(scanner.Text())
-				if input == "exit" || input == "quit" {
-					cancel()
-					return
-				}
-				
-				if input == "" {
-					continue
-				}
-				
-				fmt.Printf("INPUT: %s\n", input)
-				
-				// Start claude process for this input
-				go func(prompt string) {
-					runSinglePrompt(ctx, prompt)
-				}(input)
+		for range ch {
+			if err := pty.InheritSize(os.Stdin, p.ptmx); err != nil {
+				log.Printf("error resizing pty: %s", err)
 			}
 		}
 	}()
+	ch <- syscall.SIGWINCH // Initial resize
 
-	// Wait for context cancellation
-	<-ctx.Done()
+	// Set stdin in raw mode
+	p.oldTermState, err = term.MakeRaw(int(os.Stdin.Fd()))
+	if err != nil {
+		return fmt.Errorf("failed to set raw mode: %w", err)
+	}
+	defer func() { _ = term.Restore(int(os.Stdin.Fd()), p.oldTermState) }()
+
+	// Handle signals
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	
+	// Create done channel
+	done := make(chan struct{})
+
+	// Copy stdin to pty
+	go p.handleInput(done)
+
+	// Copy pty to stdout with enhancements
+	go p.handleOutput(done)
+
+	// Wait for signal or completion
+	select {
+	case <-sigCh:
+		term.Restore(int(os.Stdin.Fd()), p.oldTermState)
+		fmt.Println("\r\nShutting down...")
+	case <-done:
+		// Normal completion
+	}
+	
 	return nil
 }
 
-func runSinglePrompt(ctx context.Context, prompt string) {
-	// Start loading animation
-	stopLoading := make(chan bool)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	
-	go func() {
-		defer wg.Done()
-		showLoadingIndicator(stopLoading)
-	}()
-
-	// Try stream-json first, fallback to regular text if it fails
-	useStreaming := true
-	var cmd *exec.Cmd
-	
-	if useStreaming {
-		cmd = exec.CommandContext(ctx, "claude", "--print", "--output-format", "stream-json", "--verbose", prompt)
-	} else {
-		cmd = exec.CommandContext(ctx, "claude", "--print", prompt)
-	}
-	
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		stopLoading <- true
-		wg.Wait()
-		fmt.Fprintf(os.Stderr, "Error creating stdout pipe: %v\n", err)
-		return
-	}
-	
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		stopLoading <- true
-		wg.Wait()
-		fmt.Fprintf(os.Stderr, "Error creating stderr pipe: %v\n", err)
-		return
-	}
-
-	if err := cmd.Start(); err != nil {
-		stopLoading <- true
-		wg.Wait()
-		fmt.Fprintf(os.Stderr, "Error starting claude: %v\n", err)
-		return
-	}
-
-	// Stop loading and start streaming output
-	stopLoading <- true
-	wg.Wait()
-	
-	fmt.Printf("\n🤖 Claude is responding:\n")
-	fmt.Println("─────────────────────────")
-
-	// Stream output based on mode
-	if useStreaming {
-		go streamJSONOutput(stdout)
-	} else {
-		go streamTextOutput(stdout)
-	}
-	go streamOutput(stderr, "ERROR")
-
-	if err := cmd.Wait(); err != nil {
-		if ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "\nClaude command failed: %v\n", err)
-			// If streaming failed, try again with regular text mode
-			if useStreaming {
-				fmt.Println("Retrying with text mode...")
-				runSinglePromptText(ctx, prompt)
-				return
-			}
-		}
-	}
-	
-	fmt.Println("\n─────────────────────────")
-	fmt.Printf("✅ Response complete at %s\n", time.Now().Format("15:04:05"))
-}
-
-func runSinglePromptText(ctx context.Context, prompt string) {
-	cmd := exec.CommandContext(ctx, "claude", "--print", prompt)
-	
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating stdout pipe: %v\n", err)
-		return
-	}
-	
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error creating stderr pipe: %v\n", err)
-		return
-	}
-
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error starting claude: %v\n", err)
-		return
-	}
-
-	fmt.Printf("\n🤖 Claude is responding (text mode):\n")
-	fmt.Println("─────────────────────────")
-
-	go streamTextOutput(stdout)
-	go streamOutput(stderr, "ERROR")
-
-	if err := cmd.Wait(); err != nil {
-		if ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "\nClaude command failed: %v\n", err)
-		}
-	}
-	
-	fmt.Println("\n─────────────────────────")
-	fmt.Printf("✅ Response complete at %s\n", time.Now().Format("15:04:05"))
-}
-
-func showLoadingIndicator(stop chan bool) {
-	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-	i := 0
-	
-	fmt.Printf("\n%s Claude is thinking", frames[i])
-	
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	
+func (p *ProxyState) handleInput(done chan struct{}) {
+	buf := make([]byte, 1024)
 	for {
-		select {
-		case <-stop:
-			fmt.Printf("\r                                    \r") // Clear the loading line
+		n, err := os.Stdin.Read(buf)
+		if err != nil {
+			if err != io.EOF {
+				log.Printf("Error reading stdin: %v", err)
+			}
+			done <- struct{}{}
 			return
-		case <-ticker.C:
-			i = (i + 1) % len(frames)
-			fmt.Printf("\r%s Claude is thinking", frames[i])
-		}
-	}
-}
-
-func streamJSONOutput(reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			continue
 		}
 		
-		// Parse the streaming JSON from Claude CLI
-		var streamData map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &streamData); err != nil {
-			// If it's not JSON, print as-is
-			fmt.Print(line)
-			continue
-		}
-		
-		// Handle different types of JSON messages from Claude CLI
-		if msgType, ok := streamData["type"].(string); ok {
-			switch msgType {
-			case "assistant":
-				// Extract content from assistant message
-				if message, ok := streamData["message"].(map[string]interface{}); ok {
-					if content, ok := message["content"].([]interface{}); ok {
-						for _, item := range content {
-							if contentItem, ok := item.(map[string]interface{}); ok {
-								if text, ok := contentItem["text"].(string); ok {
-									fmt.Print(text)
-								}
-							}
-						}
-					}
+		// Check if we're in a permission prompt
+		if p.inPermPrompt {
+			// Handle arrow keys in permission prompt
+			if n == 3 && buf[0] == 27 && buf[1] == 91 {
+				switch buf[2] {
+				case 65: // Up arrow
+					// Send up arrow to Claude
+					p.ptmx.Write(buf[:n])
+					continue
+				case 66: // Down arrow
+					// Send down arrow to Claude
+					p.ptmx.Write(buf[:n])
+					continue
 				}
-			case "result":
-				// Final result - we can extract the result text if needed
-				if result, ok := streamData["result"].(string); ok {
-					// Only print if we haven't already printed from assistant message
-					if !strings.Contains(result, "\n") {
-						fmt.Print(result)
-					}
-				}
-			case "system":
-				// System messages - usually initialization, skip for cleaner output
-				continue
-			default:
-				// Unknown type, skip
-				continue
 			}
 		}
+		
+		// Forward input to PTY
+		if _, err := p.ptmx.Write(buf[:n]); err != nil {
+			log.Printf("Error writing to pty: %v", err)
+			done <- struct{}{}
+			return
+		}
+	}
+}
+
+func (p *ProxyState) handleOutput(done chan struct{}) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := p.ptmx.Read(buf)
+		if err != nil {
+			if err != io.EOF {
+				log.Printf("Error reading from pty: %v", err)
+			}
+			done <- struct{}{}
+			return
+		}
+		
+		// Process the output
+		p.processOutput(buf[:n])
+		
+		// Write to stdout
+		if _, err := os.Stdout.Write(buf[:n]); err != nil {
+			log.Printf("Error writing to stdout: %v", err)
+			done <- struct{}{}
+			return
+		}
+	}
+}
+
+func (p *ProxyState) processOutput(data []byte) {
+	p.bufferMutex.Lock()
+	defer p.bufferMutex.Unlock()
+	
+	// Add to buffer
+	p.outputBuffer.Write(data)
+	
+	// Get current buffer content
+	content := p.outputBuffer.String()
+	
+	// Check for permission prompt patterns
+	if !p.inPermPrompt && p.detectPermissionPrompt(content) {
+		p.inPermPrompt = true
+		p.showEnhancementHint()
 	}
 	
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "\nError reading JSON stream: %v\n", err)
+	// Check if permission prompt ended
+	if p.inPermPrompt && strings.Contains(content, "╰") {
+		p.inPermPrompt = false
+		// Reset buffer after prompt
+		p.outputBuffer.Reset()
+	}
+	
+	// Keep buffer size reasonable
+	if p.outputBuffer.Len() > 10000 {
+		// Keep last 5000 bytes
+		temp := p.outputBuffer.Bytes()
+		p.outputBuffer.Reset()
+		if len(temp) > 5000 {
+			p.outputBuffer.Write(temp[len(temp)-5000:])
+		}
 	}
 }
 
-func streamTextOutput(reader io.Reader) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		fmt.Println(line)
+func (p *ProxyState) detectPermissionPrompt(content string) bool {
+	// Look for Claude's permission prompt patterns
+	patterns := []string{
+		`╭─+╮`,
+		`│.*command.*│`,
+		`Do you want to proceed\?`,
+		`❯.*Yes`,
 	}
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "\nError reading text stream: %v\n", err)
+	
+	for _, pattern := range patterns {
+		if matched, _ := regexp.MatchString(pattern, content); matched {
+			return true
+		}
 	}
+	
+	return false
 }
 
-func streamOutput(reader io.Reader, prefix string) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		timestamp := time.Now().Format("15:04:05")
-		fmt.Printf("[%s] %s: %s\n", timestamp, prefix, line)
-	}
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading %s: %v\n", prefix, err)
-	}
+func (p *ProxyState) showEnhancementHint() {
+	// Show a subtle hint about enhanced navigation
+	go func() {
+		time.Sleep(100 * time.Millisecond) // Small delay to let prompt render
+		
+		// Save cursor position
+		fmt.Print("\033[s")
+		
+		// Move to bottom of screen and show hint
+		fmt.Print("\033[999B") // Move down
+		fmt.Print("\033[2K")   // Clear line
+		fmt.Print("\r\033[90m[Enhanced Mode: Use ↑/↓ arrows to navigate, Enter to select, 1-3 for direct selection]\033[0m")
+		
+		// Restore cursor position
+		fmt.Print("\033[u")
+		
+		// Hide hint after 3 seconds
+		time.Sleep(3 * time.Second)
+		fmt.Print("\033[s")
+		fmt.Print("\033[999B")
+		fmt.Print("\033[2K")
+		fmt.Print("\033[u")
+	}()
 }
