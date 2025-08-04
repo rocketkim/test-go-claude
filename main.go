@@ -446,11 +446,36 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Start PTY output handler
 	go s.handlePTYOutput(session)
 
+	// Set up ping/pong handlers for connection keep-alive
+	conn.SetPongHandler(func(string) error {
+		session.LastActive = time.Now()
+		return nil
+	})
+	
+	// Start periodic ping
+	pingTicker := time.NewTicker(30 * time.Second)
+	defer pingTicker.Stop()
+	
+	go func() {
+		for {
+			select {
+			case <-pingTicker.C:
+				if err := conn.WriteJSON(WSMessage{
+					Type:      MessageTypePing,
+					Timestamp: time.Now(),
+				}); err != nil {
+					log.Printf("Ping failed for session %s: %v", session.ID, err)
+					return
+				}
+			}
+		}
+	}()
+
 	// Handle incoming messages
 	for {
 		var msg WSMessage
 		if err := conn.ReadJSON(&msg); err != nil {
-			log.Printf("WebSocket read error: %v", err)
+			log.Printf("WebSocket read error for session %s: %v", session.ID, err)
 			break
 		}
 
@@ -466,18 +491,25 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				Type:      MessageTypePong,
 				Timestamp: time.Now(),
 			})
+		case MessageTypePong:
+			// Pong received, connection is alive
+			log.Printf("Pong received from session %s", session.ID)
 		}
 	}
+	
+	log.Printf("WebSocket handler exiting for session %s", session.ID)
 }
 
 func (s *Server) handleInput(session *Session, msg WSMessage) {
 	inputData, ok := msg.Data.(map[string]interface{})
 	if !ok {
+		log.Printf("Invalid input data format for session %s", session.ID)
 		return
 	}
 
 	text, ok := inputData["text"].(string)
 	if !ok {
+		log.Printf("Invalid text format for session %s", session.ID)
 		return
 	}
 
@@ -486,7 +518,18 @@ func (s *Server) handleInput(session *Session, msg WSMessage) {
 	defer session.mu.Unlock()
 
 	if session.PTY != nil {
-		session.PTY.Write([]byte(text))
+		// Don't modify the input - send it raw to the PTY
+		// The terminal and Claude CLI will handle line endings and special characters
+		
+		log.Printf("Writing to PTY for session %s: %q (len=%d)", session.ID, text, len(text))
+		n, err := session.PTY.Write([]byte(text))
+		if err != nil {
+			log.Printf("Error writing to PTY for session %s: %v", session.ID, err)
+		} else {
+			log.Printf("Wrote %d bytes to PTY for session %s", n, session.ID)
+		}
+	} else {
+		log.Printf("PTY is nil for session %s", session.ID)
 	}
 }
 
@@ -509,31 +552,97 @@ func (s *Server) handleResize(session *Session, msg WSMessage) {
 
 func (s *Server) handlePTYOutput(session *Session) {
 	buf := make([]byte, 4096)
+	
+	// Send initial connection message
+	if session.ClientConn != nil {
+		session.ClientConn.WriteJSON(WSMessage{
+			Type: MessageTypeOutput,
+			Data: OutputData{
+				Text:        "Claude CLI session starting...\n",
+				IsStreaming: true,
+			},
+			Timestamp: time.Now(),
+		})
+	}
+	
+	// Add a small delay to let Claude CLI initialize
+	time.Sleep(100 * time.Millisecond)
+	
+	log.Printf("Starting PTY output handler for session %s", session.ID)
+	
+	consecutiveErrors := 0
 	for {
-		n, err := session.PTY.Read(buf)
-		if err != nil {
-			log.Printf("PTY read error: %v", err)
+		// Check if session is still valid
+		session.mu.Lock()
+		if session.PTY == nil {
+			session.mu.Unlock()
+			log.Printf("PTY is nil for session %s", session.ID)
 			break
 		}
+		pty := session.PTY
+		session.mu.Unlock()
+		
+		n, err := pty.Read(buf)
+		if err != nil {
+			
+			if err == io.EOF {
+				log.Printf("PTY EOF for session %s", session.ID)
+				break
+			}
+			
+			consecutiveErrors++
+			log.Printf("PTY read error for session %s (error %d): %v", session.ID, consecutiveErrors, err)
+			
+			if consecutiveErrors > 10 {
+				// Too many consecutive errors, exit
+				if session.ClientConn != nil {
+					session.ClientConn.WriteJSON(WSMessage{
+						Type: MessageTypeError,
+						Data: map[string]string{
+							"error": "Claude CLI session ended",
+						},
+						Timestamp: time.Now(),
+					})
+				}
+				break
+			}
+			
+			// Wait a bit before retrying
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		
+		// Reset error counter on successful read
+		consecutiveErrors = 0
 
-		output := buf[:n]
+		if n > 0 {
+			output := buf[:n]
+			
+			log.Printf("Read %d bytes from PTY for session %s: %q", n, session.ID, string(output))
 
-		// Buffer the output
-		session.Buffer.Write(output)
+			// Buffer the output
+			session.Buffer.Write(output)
 
-		// Send to client
-		if session.ClientConn != nil {
-			session.ClientConn.WriteJSON(WSMessage{
-				Type: MessageTypeOutput,
-				Data: OutputData{
-					Text:        string(output),
-					IsStreaming: true,
-					Enhancement: s.detectEnhancement(output),
-				},
-				Timestamp: time.Now(),
-			})
+			// Send to client
+			if session.ClientConn != nil {
+				err := session.ClientConn.WriteJSON(WSMessage{
+					Type: MessageTypeOutput,
+					Data: OutputData{
+						Text:        string(output),
+						IsStreaming: true,
+						Enhancement: s.detectEnhancement(output),
+					},
+					Timestamp: time.Now(),
+				})
+				if err != nil {
+					log.Printf("WebSocket write error for session %s: %v", session.ID, err)
+					break
+				}
+			}
 		}
 	}
+	
+	log.Printf("PTY output handler exiting for session %s", session.ID)
 }
 
 func (s *Server) detectEnhancement(output []byte) *Enhancement {
@@ -671,10 +780,23 @@ func (sm *SessionManager) CreateSession() (*Session, error) {
 
 	// Start Claude CLI with PTY
 	cmd := exec.Command("claude")
+	
+	// Set environment for Claude CLI
+	cmd.Env = append(os.Environ(), 
+		"TERM=xterm-256color",
+		"CLAUDE_CLI_INTERACTIVE=true",
+	)
+	
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start Claude CLI: %w", err)
 	}
+
+	// Set initial PTY size
+	pty.Setsize(ptmx, &pty.Winsize{
+		Rows: 24,
+		Cols: 80,
+	})
 
 	session := &Session{
 		ID:         uuid.New().String(),
@@ -686,6 +808,8 @@ func (sm *SessionManager) CreateSession() (*Session, error) {
 	}
 
 	sm.sessions[session.ID] = session
+	
+	log.Printf("Created new Claude CLI session: %s", session.ID)
 
 	return session, nil
 }
