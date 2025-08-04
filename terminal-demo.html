@@ -427,13 +427,19 @@
         
         // File management functions
         function loadFileList() {
+            console.log('Loading file list...');
             fetch('/api/files')
-                .then(response => response.json())
+                .then(response => {
+                    console.log('File list response status:', response.status);
+                    return response.json();
+                })
                 .then(files => {
+                    console.log('Loaded files:', files.length);
                     const fileList = document.getElementById('fileList');
                     fileList.innerHTML = '';
                     
                     files.forEach(file => {
+                        console.log('Processing file:', file.name, 'status:', file.status);
                         const item = document.createElement('div');
                         item.className = 'file-item';
                         if (file.status) {
@@ -522,12 +528,18 @@
         function loadDiff(filepath) {
             if (!filepath) return;
             
+            console.log('Loading diff for:', filepath);
             document.querySelector('.loading').style.display = 'block';
             document.getElementById('diffContainer').innerHTML = '';
             
             fetch(`/api/diff?path=${encodeURIComponent(filepath)}`)
-                .then(response => response.text())
+                .then(response => {
+                    console.log('Diff response status:', response.status);
+                    return response.text();
+                })
                 .then(diff => {
+                    console.log('Diff content:', diff.length, 'characters');
+                    console.log('Diff preview:', diff.substring(0, 200));
                     document.querySelector('.loading').style.display = 'none';
                     displayDiff(diff);
                 })
@@ -538,18 +550,21 @@
         }
         
         function displayDiff(diff) {
+            console.log('Displaying diff, length:', diff ? diff.length : 0);
             const container = document.getElementById('diffContainer');
             container.innerHTML = '';
             
             if (!diff || diff.trim() === '') {
+                console.log('No diff content, showing "No changes"');
                 container.innerHTML = '<div style="color: #6b7280; padding: 20px;">No changes</div>';
                 return;
             }
             
             const lines = diff.split('\n');
+            console.log('Processing', lines.length, 'diff lines');
             let html = '';
             
-            lines.forEach(line => {
+            lines.forEach((line, index) => {
                 let className = 'context';
                 if (line.startsWith('+')) {
                     className = 'added';
@@ -563,6 +578,7 @@
                 html += `<div class="diff-line ${className}">${escapeHtml(line)}</div>`;
             });
             
+            console.log('Generated HTML length:', html.length);
             container.innerHTML = html;
         }
         

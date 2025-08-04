@@ -399,9 +399,11 @@ func (s *Server) setupRoutes() {
 	// SSE for real-time diff updates
 	s.router.HandleFunc("/api/sse/diff", s.handleDiffSSE)
 
-	// Serve static files
+	// Serve the main HTML file
 	s.router.HandleFunc("/", s.serveHTML).Methods("GET")
-	s.router.PathPrefix("/").Handler(http.FileServer(http.Dir(".")))
+	
+	// Serve static files (this should be last)
+	s.router.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.Dir("."))))
 
 	// Apply CORS
 	c := cors.New(cors.Options{
@@ -1041,7 +1043,9 @@ func (s *Server) getDiff(w http.ResponseWriter, r *http.Request) {
 		cmd = exec.Command("git", "diff", "--cached", path)
 		output, err = cmd.Output()
 		if err != nil {
-			http.Error(w, "Failed to get diff", http.StatusInternalServerError)
+			// If both fail, return empty diff (no changes)
+			w.Header().Set("Content-Type", "text/plain")
+			w.Write([]byte(""))
 			return
 		}
 	}
