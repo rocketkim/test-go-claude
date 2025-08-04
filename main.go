@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,9 +18,94 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/google/uuid"
+	"github.com/gorilla/mux"
+	"github.com/gorilla/websocket"
+	"github.com/rs/cors"
 	"golang.org/x/term"
 )
 
+// Application modes
+const (
+	ModeProxy  = "proxy"
+	ModeServer = "server"
+)
+
+// Message types for WebSocket communication
+const (
+	MessageTypeInput       = "input"
+	MessageTypeOutput      = "output"
+	MessageTypeError       = "error"
+	MessageTypeStatus      = "status"
+	MessageTypeEnhancement = "enhancement"
+	MessageTypeResize      = "resize"
+	MessageTypePing        = "ping"
+	MessageTypePong        = "pong"
+)
+
+// WebSocket message structures
+type WSMessage struct {
+	Type      string      `json:"type"`
+	Data      interface{} `json:"data"`
+	SessionID string      `json:"sessionId,omitempty"`
+	Timestamp time.Time   `json:"timestamp"`
+}
+
+type InputData struct {
+	Text string `json:"text"`
+}
+
+type OutputData struct {
+	Text        string       `json:"text"`
+	HTML        string       `json:"html,omitempty"`
+	IsStreaming bool         `json:"isStreaming"`
+	Enhancement *Enhancement `json:"enhancement,omitempty"`
+}
+
+type Enhancement struct {
+	Type    string   `json:"type"`
+	Options []string `json:"options,omitempty"`
+}
+
+type ResizeData struct {
+	Rows int `json:"rows"`
+	Cols int `json:"cols"`
+}
+
+// Session represents a Claude CLI session
+type Session struct {
+	ID         string
+	PTY        *os.File
+	Process    *exec.Cmd
+	Created    time.Time
+	LastActive time.Time
+	ClientConn *websocket.Conn
+	Buffer     *RingBuffer
+	mu         sync.Mutex
+}
+
+// SessionManager manages all active sessions
+type SessionManager struct {
+	sessions map[string]*Session
+	mu       sync.RWMutex
+}
+
+// RingBuffer for session output buffering
+type RingBuffer struct {
+	data []byte
+	size int
+	head int
+	mu   sync.Mutex
+}
+
+// Server configuration
+type Server struct {
+	sessionManager *SessionManager
+	upgrader       websocket.Upgrader
+	router         *mux.Router
+}
+
+// ProxyState for PTY proxy mode
 type ProxyState struct {
 	ptmx            *os.File
 	oldTermState    *term.State
@@ -27,11 +115,32 @@ type ProxyState struct {
 	permPromptLines []string
 }
 
+var (
+	mode   = flag.String("mode", ModeProxy, "Application mode: 'proxy' for PTY proxy, 'server' for streaming server")
+	port   = flag.String("port", "8080", "Port for server mode")
+	server *Server
+)
+
 func main() {
+	flag.Parse()
+
+	switch *mode {
+	case ModeProxy:
+		runProxyMode()
+	case ModeServer:
+		runServerMode()
+	default:
+		log.Fatalf("Invalid mode: %s. Use 'proxy' or 'server'", *mode)
+	}
+}
+
+// PTY Proxy Mode
+func runProxyMode() {
+	fmt.Println("🔌 Starting Claude CLI PTY Proxy...")
 	proxy := &ProxyState{
 		outputBuffer: bytes.NewBuffer(nil),
 	}
-	
+
 	if err := proxy.run(); err != nil {
 		log.Fatalf("Error: %v", err)
 	}
@@ -71,7 +180,7 @@ func (p *ProxyState) run() error {
 	// Handle signals
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	
+
 	// Create done channel
 	done := make(chan struct{})
 
@@ -89,7 +198,7 @@ func (p *ProxyState) run() error {
 	case <-done:
 		// Normal completion
 	}
-	
+
 	return nil
 }
 
@@ -104,7 +213,7 @@ func (p *ProxyState) handleInput(done chan struct{}) {
 			done <- struct{}{}
 			return
 		}
-		
+
 		// Check if we're in a permission prompt
 		if p.inPermPrompt {
 			// Handle arrow keys in permission prompt
@@ -121,7 +230,7 @@ func (p *ProxyState) handleInput(done chan struct{}) {
 				}
 			}
 		}
-		
+
 		// Forward input to PTY
 		if _, err := p.ptmx.Write(buf[:n]); err != nil {
 			log.Printf("Error writing to pty: %v", err)
@@ -142,10 +251,10 @@ func (p *ProxyState) handleOutput(done chan struct{}) {
 			done <- struct{}{}
 			return
 		}
-		
+
 		// Process the output
 		p.processOutput(buf[:n])
-		
+
 		// Write to stdout
 		if _, err := os.Stdout.Write(buf[:n]); err != nil {
 			log.Printf("Error writing to stdout: %v", err)
@@ -158,26 +267,26 @@ func (p *ProxyState) handleOutput(done chan struct{}) {
 func (p *ProxyState) processOutput(data []byte) {
 	p.bufferMutex.Lock()
 	defer p.bufferMutex.Unlock()
-	
+
 	// Add to buffer
 	p.outputBuffer.Write(data)
-	
+
 	// Get current buffer content
 	content := p.outputBuffer.String()
-	
+
 	// Check for permission prompt patterns
 	if !p.inPermPrompt && p.detectPermissionPrompt(content) {
 		p.inPermPrompt = true
 		p.showEnhancementHint()
 	}
-	
+
 	// Check if permission prompt ended
 	if p.inPermPrompt && strings.Contains(content, "╰") {
 		p.inPermPrompt = false
 		// Reset buffer after prompt
 		p.outputBuffer.Reset()
 	}
-	
+
 	// Keep buffer size reasonable
 	if p.outputBuffer.Len() > 10000 {
 		// Keep last 5000 bytes
@@ -197,13 +306,13 @@ func (p *ProxyState) detectPermissionPrompt(content string) bool {
 		`Do you want to proceed\?`,
 		`❯.*Yes`,
 	}
-	
+
 	for _, pattern := range patterns {
 		if matched, _ := regexp.MatchString(pattern, content); matched {
 			return true
 		}
 	}
-	
+
 	return false
 }
 
@@ -211,18 +320,18 @@ func (p *ProxyState) showEnhancementHint() {
 	// Show a subtle hint about enhanced navigation
 	go func() {
 		time.Sleep(100 * time.Millisecond) // Small delay to let prompt render
-		
+
 		// Save cursor position
 		fmt.Print("\033[s")
-		
+
 		// Move to bottom of screen and show hint
 		fmt.Print("\033[999B") // Move down
 		fmt.Print("\033[2K")   // Clear line
 		fmt.Print("\r\033[90m[Enhanced Mode: Use ↑/↓ arrows to navigate, Enter to select, 1-3 for direct selection]\033[0m")
-		
+
 		// Restore cursor position
 		fmt.Print("\033[u")
-		
+
 		// Hide hint after 3 seconds
 		time.Sleep(3 * time.Second)
 		fmt.Print("\033[s")
@@ -230,4 +339,406 @@ func (p *ProxyState) showEnhancementHint() {
 		fmt.Print("\033[2K")
 		fmt.Print("\033[u")
 	}()
+}
+
+// Server Mode
+func runServerMode() {
+	fmt.Printf("🚀 Starting Claude CLI Streaming Server on port %s...\n", *port)
+
+	// Initialize server
+	server = &Server{
+		sessionManager: &SessionManager{
+			sessions: make(map[string]*Session),
+		},
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(r *http.Request) bool {
+				// Configure CORS properly in production
+				return true
+			},
+			ReadBufferSize:  1024,
+			WriteBufferSize: 1024,
+		},
+	}
+
+	// Setup routes
+	server.setupRoutes()
+
+	// Start server
+	log.Printf("Claude Stream Server listening on :%s", *port)
+	if err := http.ListenAndServe(":"+*port, server.router); err != nil {
+		log.Fatal("Server failed:", err)
+	}
+}
+
+func (s *Server) setupRoutes() {
+	s.router = mux.NewRouter()
+
+	// WebSocket endpoints
+	s.router.HandleFunc("/ws/session", s.handleWebSocket)
+
+	// REST API endpoints
+	s.router.HandleFunc("/api/session", s.createSession).Methods("POST")
+	s.router.HandleFunc("/api/session/{id}", s.deleteSession).Methods("DELETE")
+	s.router.HandleFunc("/api/session/{id}/status", s.getSessionStatus).Methods("GET")
+	s.router.HandleFunc("/api/session/{id}/input", s.sendInput).Methods("POST")
+
+	// SSE endpoint
+	s.router.HandleFunc("/sse/stream/{id}", s.handleSSE)
+
+	// Health check
+	s.router.HandleFunc("/health", s.healthCheck).Methods("GET")
+
+	// Apply CORS
+	c := cors.New(cors.Options{
+		AllowedOrigins:   []string{"*"}, // Configure properly in production
+		AllowedMethods:   []string{"GET", "POST", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"*"},
+		AllowCredentials: true,
+	})
+
+	// Wrap the router with CORS
+	s.router.Use(func(next http.Handler) http.Handler {
+		return c.Handler(next)
+	})
+}
+
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("WebSocket upgrade failed: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	// Create or get session
+	sessionID := r.URL.Query().Get("sessionId")
+	var session *Session
+
+	if sessionID != "" {
+		session = s.sessionManager.GetSession(sessionID)
+	}
+
+	if session == nil {
+		// Create new session
+		session, err = s.sessionManager.CreateSession()
+		if err != nil {
+			conn.WriteJSON(WSMessage{
+				Type:      MessageTypeError,
+				Data:      map[string]string{"error": "Failed to create session"},
+				Timestamp: time.Now(),
+			})
+			return
+		}
+	}
+
+	session.ClientConn = conn
+
+	// Send session ID to client
+	conn.WriteJSON(WSMessage{
+		Type: MessageTypeStatus,
+		Data: map[string]string{
+			"sessionId": session.ID,
+			"status":    "connected",
+		},
+		Timestamp: time.Now(),
+	})
+
+	// Start PTY output handler
+	go s.handlePTYOutput(session)
+
+	// Handle incoming messages
+	for {
+		var msg WSMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			log.Printf("WebSocket read error: %v", err)
+			break
+		}
+
+		session.LastActive = time.Now()
+
+		switch msg.Type {
+		case MessageTypeInput:
+			s.handleInput(session, msg)
+		case MessageTypeResize:
+			s.handleResize(session, msg)
+		case MessageTypePing:
+			conn.WriteJSON(WSMessage{
+				Type:      MessageTypePong,
+				Timestamp: time.Now(),
+			})
+		}
+	}
+}
+
+func (s *Server) handleInput(session *Session, msg WSMessage) {
+	inputData, ok := msg.Data.(map[string]interface{})
+	if !ok {
+		return
+	}
+
+	text, ok := inputData["text"].(string)
+	if !ok {
+		return
+	}
+
+	// Write to PTY
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	if session.PTY != nil {
+		session.PTY.Write([]byte(text))
+	}
+}
+
+func (s *Server) handleResize(session *Session, msg WSMessage) {
+	resizeData, ok := msg.Data.(map[string]interface{})
+	if !ok {
+		return
+	}
+
+	rows, _ := resizeData["rows"].(float64)
+	cols, _ := resizeData["cols"].(float64)
+
+	if session.PTY != nil {
+		pty.Setsize(session.PTY, &pty.Winsize{
+			Rows: uint16(rows),
+			Cols: uint16(cols),
+		})
+	}
+}
+
+func (s *Server) handlePTYOutput(session *Session) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := session.PTY.Read(buf)
+		if err != nil {
+			log.Printf("PTY read error: %v", err)
+			break
+		}
+
+		output := buf[:n]
+
+		// Buffer the output
+		session.Buffer.Write(output)
+
+		// Send to client
+		if session.ClientConn != nil {
+			session.ClientConn.WriteJSON(WSMessage{
+				Type: MessageTypeOutput,
+				Data: OutputData{
+					Text:        string(output),
+					IsStreaming: true,
+					Enhancement: s.detectEnhancement(output),
+				},
+				Timestamp: time.Now(),
+			})
+		}
+	}
+}
+
+func (s *Server) detectEnhancement(output []byte) *Enhancement {
+	// Detect permission prompts or other enhanceable content
+	outputStr := string(output)
+
+	if containsPermissionPrompt(outputStr) {
+		return &Enhancement{
+			Type:    "permission_prompt",
+			Options: []string{"Yes", "No", "Cancel"},
+		}
+	}
+
+	return nil
+}
+
+func containsPermissionPrompt(output string) bool {
+	// Enhanced detection logic
+	patterns := []string{
+		`╭─+╮`,
+		`│.*command.*│`,
+		`Do you want to proceed\?`,
+		`❯.*Yes`,
+	}
+
+	for _, pattern := range patterns {
+		if matched, _ := regexp.MatchString(pattern, output); matched {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
+	session, err := s.sessionManager.CreateSession()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"sessionId": session.ID,
+		"status":    "created",
+	})
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	sessionID := vars["id"]
+
+	s.sessionManager.DeleteSession(sessionID)
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) getSessionStatus(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	sessionID := vars["id"]
+
+	session := s.sessionManager.GetSession(sessionID)
+	if session == nil {
+		http.Error(w, "Session not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"sessionId":  session.ID,
+		"created":    session.Created,
+		"lastActive": session.LastActive,
+		"connected":  session.ClientConn != nil,
+	})
+}
+
+func (s *Server) sendInput(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	sessionID := vars["id"]
+
+	session := s.sessionManager.GetSession(sessionID)
+	if session == nil {
+		http.Error(w, "Session not found", http.StatusNotFound)
+		return
+	}
+
+	var input InputData
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	session.mu.Lock()
+	defer session.mu.Unlock()
+
+	if session.PTY != nil {
+		session.PTY.Write([]byte(input.Text))
+	}
+
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	// Server-Sent Events implementation
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	vars := mux.Vars(r)
+	sessionID := vars["id"]
+
+	session := s.sessionManager.GetSession(sessionID)
+	if session == nil {
+		fmt.Fprintf(w, "event: error\ndata: Session not found\n\n")
+		return
+	}
+
+	// TODO: Implement SSE streaming
+	fmt.Fprintf(w, "event: connected\ndata: {\"sessionId\": \"%s\"}\n\n", sessionID)
+	w.(http.Flusher).Flush()
+}
+
+func (s *Server) healthCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":    "healthy",
+		"sessions":  s.sessionManager.CountSessions(),
+		"timestamp": time.Now(),
+	})
+}
+
+// SessionManager methods
+func (sm *SessionManager) CreateSession() (*Session, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	// Start Claude CLI with PTY
+	cmd := exec.Command("claude")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start Claude CLI: %w", err)
+	}
+
+	session := &Session{
+		ID:         uuid.New().String(),
+		PTY:        ptmx,
+		Process:    cmd,
+		Created:    time.Now(),
+		LastActive: time.Now(),
+		Buffer:     NewRingBuffer(1024 * 1024), // 1MB buffer
+	}
+
+	sm.sessions[session.ID] = session
+
+	return session, nil
+}
+
+func (sm *SessionManager) GetSession(id string) *Session {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return sm.sessions[id]
+}
+
+func (sm *SessionManager) DeleteSession(id string) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if session, exists := sm.sessions[id]; exists {
+		session.mu.Lock()
+		if session.PTY != nil {
+			session.PTY.Close()
+		}
+		if session.Process != nil {
+			session.Process.Process.Kill()
+		}
+		if session.ClientConn != nil {
+			session.ClientConn.Close()
+		}
+		session.mu.Unlock()
+
+		delete(sm.sessions, id)
+	}
+}
+
+func (sm *SessionManager) CountSessions() int {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	return len(sm.sessions)
+}
+
+// RingBuffer implementation
+func NewRingBuffer(size int) *RingBuffer {
+	return &RingBuffer{
+		data: make([]byte, size),
+		size: size,
+	}
+}
+
+func (rb *RingBuffer) Write(p []byte) (n int, err error) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	n = len(p)
+	for i := 0; i < n; i++ {
+		rb.data[rb.head] = p[i]
+		rb.head = (rb.head + 1) % rb.size
+	}
+	return n, nil
 }

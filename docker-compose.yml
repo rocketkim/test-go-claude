@@ -1,0 +1,55 @@
+version: '3.8'
+
+services:
+  claude-stream:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: claude-stream-server:latest
+    container_name: claude-stream-server
+    ports:
+      - "8080:8080"
+    environment:
+      - CLAUDE_API_KEY=${CLAUDE_API_KEY}
+      - PORT=8080
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}
+      - MAX_SESSIONS=${MAX_SESSIONS:-100}
+      - SESSION_TIMEOUT=${SESSION_TIMEOUT:-30m}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      # Mount for persistent sessions (optional)
+      - claude-sessions:/var/lib/claude
+      # Mount for logs
+      - ./logs:/var/log/claude-stream
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - claude-network
+
+  # Optional: Add a reverse proxy with SSL
+  nginx:
+    image: nginx:alpine
+    container_name: claude-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - claude-stream
+    networks:
+      - claude-network
+
+volumes:
+  claude-sessions:
+    driver: local
+
+networks:
+  claude-network:
+    driver: bridge
