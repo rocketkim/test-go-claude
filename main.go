@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -387,6 +389,19 @@ func (s *Server) setupRoutes() {
 
 	// Health check
 	s.router.HandleFunc("/health", s.healthCheck).Methods("GET")
+
+	// File API endpoints
+	s.router.HandleFunc("/api/files", s.listFiles).Methods("GET")
+	s.router.HandleFunc("/api/file", s.getFile).Methods("GET")
+	s.router.HandleFunc("/api/file", s.saveFile).Methods("POST")
+	s.router.HandleFunc("/api/diff", s.getDiff).Methods("GET")
+	
+	// SSE for real-time diff updates
+	s.router.HandleFunc("/api/sse/diff", s.handleDiffSSE)
+
+	// Serve static files
+	s.router.HandleFunc("/", s.serveHTML).Methods("GET")
+	s.router.PathPrefix("/").Handler(http.FileServer(http.Dir(".")))
 
 	// Apply CORS
 	c := cors.New(cors.Options{
@@ -865,4 +880,274 @@ func (rb *RingBuffer) Write(p []byte) (n int, err error) {
 		rb.head = (rb.head + 1) % rb.size
 	}
 	return n, nil
+}
+
+// File API structures
+type FileInfo struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Status string `json:"status,omitempty"` // modified, added, deleted
+}
+
+type FileContent struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type DiffUpdate struct {
+	File   string `json:"file"`
+	Diff   string `json:"diff"`
+	Status string `json:"status,omitempty"`
+}
+
+// File API handlers
+func (s *Server) listFiles(w http.ResponseWriter, r *http.Request) {
+	// Get git status to find modified files
+	cmd := exec.Command("git", "status", "--porcelain")
+	output, err := cmd.Output()
+	if err != nil {
+		http.Error(w, "Failed to get git status", http.StatusInternalServerError)
+		return
+	}
+
+	statusMap := make(map[string]string)
+	lines := strings.Split(string(output), "\n")
+	for _, line := range lines {
+		if len(line) > 3 {
+			status := strings.TrimSpace(line[:2])
+			filename := strings.TrimSpace(line[3:])
+			
+			switch status {
+			case "M", "MM":
+				statusMap[filename] = "modified"
+			case "A", "AM":
+				statusMap[filename] = "added"
+			case "D":
+				statusMap[filename] = "deleted"
+			case "??":
+				statusMap[filename] = "untracked"
+			}
+		}
+	}
+
+	// List all files in the current directory
+	var files []FileInfo
+	err = filepath.Walk(".", func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Skip hidden files and directories
+		if strings.HasPrefix(filepath.Base(path), ".") {
+			if info.IsDir() && path != "." {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		// Skip directories and non-text files
+		if info.IsDir() || isBinaryFile(path) {
+			return nil
+		}
+
+		// Skip node_modules and other common directories
+		if strings.Contains(path, "node_modules") || 
+		   strings.Contains(path, "vendor") ||
+		   strings.Contains(path, ".git") {
+			return nil
+		}
+
+		file := FileInfo{
+			Name: filepath.Base(path),
+			Path: path,
+		}
+
+		if status, ok := statusMap[path]; ok {
+			file.Status = status
+		}
+
+		files = append(files, file)
+		return nil
+	})
+
+	if err != nil {
+		http.Error(w, "Failed to list files", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(files)
+}
+
+func (s *Server) getFile(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		http.Error(w, "Path parameter required", http.StatusBadRequest)
+		return
+	}
+
+	// Security check - prevent path traversal
+	cleanPath := filepath.Clean(path)
+	if strings.Contains(cleanPath, "..") {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+
+	content, err := ioutil.ReadFile(cleanPath)
+	if err != nil {
+		http.Error(w, "Failed to read file", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write(content)
+}
+
+func (s *Server) saveFile(w http.ResponseWriter, r *http.Request) {
+	var fileContent FileContent
+	if err := json.NewDecoder(r.Body).Decode(&fileContent); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	// Security check - prevent path traversal
+	cleanPath := filepath.Clean(fileContent.Path)
+	if strings.Contains(cleanPath, "..") {
+		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+
+	err := ioutil.WriteFile(cleanPath, []byte(fileContent.Content), 0644)
+	if err != nil {
+		http.Error(w, "Failed to save file", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) getDiff(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		http.Error(w, "Path parameter required", http.StatusBadRequest)
+		return
+	}
+
+	// Get git diff for the file
+	cmd := exec.Command("git", "diff", path)
+	output, err := cmd.Output()
+	if err != nil {
+		// Try diff against HEAD if file is staged
+		cmd = exec.Command("git", "diff", "--cached", path)
+		output, err = cmd.Output()
+		if err != nil {
+			http.Error(w, "Failed to get diff", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write(output)
+}
+
+func (s *Server) handleDiffSSE(w http.ResponseWriter, r *http.Request) {
+	// Set headers for SSE
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	// Send initial connection message
+	fmt.Fprintf(w, "event: connected\ndata: {\"status\": \"connected\"}\n\n")
+	flusher.Flush()
+
+	// Create a ticker for periodic diff updates
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	// Track client disconnect
+	notify := r.Context().Done()
+
+	// Keep track of last known file states
+	lastStates := make(map[string]string)
+
+	for {
+		select {
+		case <-ticker.C:
+			// Get current git status
+			cmd := exec.Command("git", "status", "--porcelain")
+			output, err := cmd.Output()
+			if err != nil {
+				continue
+			}
+
+			// Parse modified files
+			lines := strings.Split(string(output), "\n")
+			for _, line := range lines {
+				if len(line) > 3 && (strings.HasPrefix(line, " M") || strings.HasPrefix(line, "M ")) {
+					filename := strings.TrimSpace(line[3:])
+					
+					// Get diff for this file
+					diffCmd := exec.Command("git", "diff", filename)
+					diffOutput, err := diffCmd.Output()
+					if err != nil {
+						continue
+					}
+
+					diffStr := string(diffOutput)
+					
+					// Check if diff has changed
+					if lastDiff, ok := lastStates[filename]; !ok || lastDiff != diffStr {
+						lastStates[filename] = diffStr
+						
+						// Send update
+						update := DiffUpdate{
+							File: filename,
+							Diff: diffStr,
+							Status: "modified",
+						}
+						
+						data, _ := json.Marshal(update)
+						fmt.Fprintf(w, "data: %s\n\n", data)
+						flusher.Flush()
+					}
+				}
+			}
+
+		case <-notify:
+			// Client disconnected
+			return
+		}
+	}
+}
+
+// Helper function to check if a file is binary
+func isBinaryFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	binaryExts := []string{
+		".exe", ".dll", ".so", ".dylib", ".bin",
+		".jpg", ".jpeg", ".png", ".gif", ".bmp", ".ico",
+		".pdf", ".doc", ".docx", ".xls", ".xlsx",
+		".zip", ".tar", ".gz", ".rar", ".7z",
+		".mp3", ".mp4", ".avi", ".mov", ".wmv",
+		".ttf", ".otf", ".woff", ".woff2",
+		".pyc", ".pyo", ".class", ".o", ".a",
+	}
+
+	for _, binExt := range binaryExts {
+		if ext == binExt {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) serveHTML(w http.ResponseWriter, r *http.Request) {
+	http.ServeFile(w, r, "terminal-demo.html")
 }

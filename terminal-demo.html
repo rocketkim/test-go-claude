@@ -1,37 +1,97 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Claude CLI Terminal Demo</title>
+    <title>Claude CLI Terminal & Code Editor</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/theme/monokai.min.css">
     <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/codemirror.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/javascript/javascript.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/python/python.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/go/go.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/xml/xml.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/css/css.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/mode/htmlmixed/htmlmixed.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/merge/merge.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.13/addon/merge/merge.min.css">
     <style>
         body {
             margin: 0;
-            padding: 20px;
+            padding: 0;
             background: #1e1e1e;
             color: #fff;
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            height: 100vh;
+            overflow: hidden;
         }
-        .container {
-            max-width: 1200px;
-            margin: 0 auto;
+        .main-container {
+            display: flex;
+            height: 100vh;
         }
-        h1 {
-            color: #fff;
-            margin-bottom: 20px;
+        .sidebar {
+            width: 250px;
+            background: #252526;
+            border-right: 1px solid #3e3e42;
+            overflow-y: auto;
+            flex-shrink: 0;
         }
-        .controls {
-            margin-bottom: 20px;
+        .content-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+        }
+        .top-bar {
+            background: #2d2d30;
+            padding: 10px;
+            border-bottom: 1px solid #3e3e42;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .editor-container {
+            flex: 1;
+            display: flex;
+            overflow: hidden;
+        }
+        .code-editor {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+        }
+        .diff-viewer {
+            flex: 1;
+            overflow: auto;
+            background: #1e1e1e;
+            border-left: 1px solid #3e3e42;
+        }
+        .terminal-container {
+            height: 300px;
+            background: #000;
+            border-top: 1px solid #3e3e42;
+            display: flex;
+            flex-direction: column;
+        }
+        .terminal-header {
+            background: #2d2d30;
+            padding: 5px 10px;
+            font-size: 12px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        #terminal {
+            flex: 1;
+            padding: 5px;
         }
         button {
             background: #3b82f6;
             color: white;
             border: none;
-            padding: 10px 20px;
-            border-radius: 6px;
+            padding: 6px 12px;
+            border-radius: 4px;
             cursor: pointer;
-            margin-right: 10px;
-            font-size: 14px;
+            font-size: 13px;
         }
         button:hover {
             background: #2563eb;
@@ -42,50 +102,157 @@
         }
         .status {
             display: inline-block;
-            padding: 8px 16px;
-            border-radius: 6px;
-            font-size: 14px;
-            margin-left: 10px;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 12px;
         }
         .connected { background: #22c55e; }
         .disconnected { background: #ef4444; }
         .connecting { background: #f59e0b; }
-        #terminal {
-            background: #000;
+        
+        /* File tree styles */
+        .file-tree {
             padding: 10px;
-            border-radius: 8px;
-            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
         }
-        .info {
-            margin-top: 20px;
-            padding: 16px;
-            background: #374151;
-            border-radius: 6px;
+        .file-tree-header {
+            font-weight: bold;
+            margin-bottom: 10px;
             font-size: 14px;
         }
-        code {
-            background: #1f2937;
-            padding: 2px 6px;
+        .file-item {
+            padding: 4px 8px;
+            cursor: pointer;
+            font-size: 13px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .file-item:hover {
+            background: #2a2d2e;
+        }
+        .file-item.selected {
+            background: #094771;
+        }
+        .file-item.modified {
+            color: #f59e0b;
+        }
+        .file-item.added {
+            color: #22c55e;
+        }
+        .file-item.deleted {
+            color: #ef4444;
+        }
+        
+        /* CodeMirror customization */
+        .CodeMirror {
+            height: 100%;
+            font-size: 13px;
+        }
+        .CodeMirror-merge {
+            height: 100%;
+        }
+        .CodeMirror-merge-2pane .CodeMirror-merge-pane {
+            width: 50%;
+        }
+        
+        /* Diff styles */
+        .diff-container {
+            padding: 10px;
+            font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
+            font-size: 12px;
+            line-height: 1.5;
+        }
+        .diff-header {
+            background: #2d2d30;
+            padding: 8px;
+            margin-bottom: 10px;
             border-radius: 4px;
+        }
+        .diff-line {
+            white-space: pre;
+            overflow-x: auto;
+        }
+        .diff-line.added {
+            background: #1a3d1a;
+            color: #4ade80;
+        }
+        .diff-line.removed {
+            background: #3d1a1a;
+            color: #f87171;
+        }
+        .diff-line.context {
+            color: #9ca3af;
+        }
+        .diff-line-number {
+            display: inline-block;
+            width: 60px;
+            color: #6b7280;
+            text-align: right;
+            padding-right: 10px;
+            user-select: none;
+        }
+        
+        /* Loading indicator */
+        .loading {
+            display: none;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #9ca3af;
+        }
+        
+        /* Resizer */
+        .resizer {
+            width: 4px;
+            background: #3e3e42;
+            cursor: col-resize;
+            position: relative;
+        }
+        .resizer:hover {
+            background: #007acc;
         }
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>Claude CLI Terminal Demo</h1>
-        
-        <div class="controls">
-            <button id="connectBtn" onclick="connect()">Connect</button>
-            <button id="disconnectBtn" onclick="disconnect()" disabled>Disconnect</button>
-            <button onclick="clearTerminal()">Clear</button>
-            <span id="status" class="status disconnected">Disconnected</span>
+    <div class="main-container">
+        <div class="sidebar">
+            <div class="file-tree">
+                <div class="file-tree-header">FILES</div>
+                <div id="fileList"></div>
+            </div>
         </div>
         
-        <div id="terminal"></div>
-        
-        <div class="info">
-            <p><strong>Session ID:</strong> <span id="sessionId">None</span></p>
-            <p><strong>Instructions:</strong> Type commands and press Enter. Use arrow keys for navigation.</p>
+        <div class="content-area">
+            <div class="top-bar">
+                <span id="currentFile">No file selected</span>
+                <button onclick="saveFile()">Save</button>
+                <button onclick="refreshDiff()">Refresh Diff</button>
+                <span id="status" class="status disconnected">Disconnected</span>
+            </div>
+            
+            <div class="editor-container">
+                <div class="code-editor">
+                    <textarea id="codeEditor"></textarea>
+                </div>
+                <div class="resizer" id="resizer"></div>
+                <div class="diff-viewer" id="diffViewer">
+                    <div class="loading">Loading diff...</div>
+                    <div class="diff-container" id="diffContainer"></div>
+                </div>
+            </div>
+            
+            <div class="terminal-container">
+                <div class="terminal-header">
+                    <span>TERMINAL</span>
+                    <div>
+                        <button id="connectBtn" onclick="connect()">Connect</button>
+                        <button id="disconnectBtn" onclick="disconnect()" disabled>Disconnect</button>
+                        <button onclick="clearTerminal()">Clear</button>
+                    </div>
+                </div>
+                <div id="terminal"></div>
+            </div>
         </div>
     </div>
 
@@ -93,11 +260,15 @@
         let ws = null;
         let sessionId = null;
         let term = null;
+        let editor = null;
+        let currentFile = null;
+        let fileWatcher = null;
+        let diffEventSource = null;
         
         // Initialize terminal
         term = new Terminal({
             cursorBlink: true,
-            fontSize: 14,
+            fontSize: 13,
             fontFamily: 'Monaco, Menlo, "Ubuntu Mono", monospace',
             theme: {
                 background: '#000000',
@@ -105,8 +276,6 @@
                 cursor: '#ffffff',
                 cursorAccent: '#000000'
             },
-            rows: 30,
-            cols: 80,
             convertEol: true,
             screenReaderMode: false,
             macOptionIsMeta: true
@@ -114,24 +283,27 @@
         
         term.open(document.getElementById('terminal'));
         
-        // Local echo is handled by Claude CLI
-        let inputBuffer = '';
+        // Initialize CodeMirror
+        editor = CodeMirror.fromTextArea(document.getElementById('codeEditor'), {
+            theme: 'monokai',
+            lineNumbers: true,
+            mode: 'javascript',
+            autoCloseBrackets: true,
+            matchBrackets: true,
+            indentUnit: 4,
+            tabSize: 4,
+            lineWrapping: false
+        });
         
         // Handle terminal input
         term.onData(data => {
             if (ws && ws.readyState === WebSocket.OPEN) {
-                // Send raw data directly to PTY
                 const message = {
                     type: 'input',
                     data: { text: data },
                     timestamp: new Date().toISOString()
                 };
                 ws.send(JSON.stringify(message));
-                
-                // Log special keys for debugging
-                if (data.charCodeAt(0) < 32) {
-                    console.log('Special key:', data.charCodeAt(0), 'hex:', data.charCodeAt(0).toString(16));
-                }
             }
         });
         
@@ -156,6 +328,9 @@
                 document.getElementById('connectBtn').disabled = true;
                 document.getElementById('disconnectBtn').disabled = false;
                 term.focus();
+                
+                // Start file watching
+                startFileWatching();
             };
             
             ws.onmessage = function(event) {
@@ -164,9 +339,7 @@
                     
                     if (message.type === 'status' && message.data.sessionId) {
                         sessionId = message.data.sessionId;
-                        document.getElementById('sessionId').textContent = sessionId;
                     } else if (message.type === 'output') {
-                        // Write output to terminal
                         term.write(message.data.text);
                     } else if (message.type === 'error') {
                         term.write('\r\n\x1b[31mError: ' + JSON.stringify(message.data) + '\x1b[0m\r\n');
@@ -190,6 +363,9 @@
                 if (event.code !== 1000) {
                     term.write('\r\n\x1b[31mConnection lost\x1b[0m\r\n');
                 }
+                
+                // Stop file watching
+                stopFileWatching();
             };
             
             // Send terminal resize events
@@ -215,10 +391,236 @@
             term.clear();
         }
         
-        // Auto-connect on page load
+        // File management functions
+        function loadFileList() {
+            fetch('/api/files')
+                .then(response => response.json())
+                .then(files => {
+                    const fileList = document.getElementById('fileList');
+                    fileList.innerHTML = '';
+                    
+                    files.forEach(file => {
+                        const item = document.createElement('div');
+                        item.className = 'file-item';
+                        if (file.status) {
+                            item.classList.add(file.status);
+                        }
+                        item.textContent = file.name;
+                        item.onclick = () => loadFile(file.path);
+                        fileList.appendChild(item);
+                    });
+                })
+                .catch(err => console.error('Failed to load file list:', err));
+        }
+        
+        function loadFile(filepath) {
+            fetch(`/api/file?path=${encodeURIComponent(filepath)}`)
+                .then(response => response.text())
+                .then(content => {
+                    currentFile = filepath;
+                    document.getElementById('currentFile').textContent = filepath;
+                    
+                    // Detect file type and set mode
+                    const mode = detectFileMode(filepath);
+                    editor.setOption('mode', mode);
+                    
+                    editor.setValue(content);
+                    editor.clearHistory();
+                    
+                    // Update selected file in sidebar
+                    document.querySelectorAll('.file-item').forEach(item => {
+                        item.classList.remove('selected');
+                        if (item.textContent === filepath.split('/').pop()) {
+                            item.classList.add('selected');
+                        }
+                    });
+                    
+                    // Load diff for this file
+                    loadDiff(filepath);
+                })
+                .catch(err => console.error('Failed to load file:', err));
+        }
+        
+        function detectFileMode(filename) {
+            const ext = filename.split('.').pop().toLowerCase();
+            const modeMap = {
+                'js': 'javascript',
+                'ts': 'javascript',
+                'py': 'python',
+                'go': 'go',
+                'html': 'htmlmixed',
+                'css': 'css',
+                'json': 'javascript',
+                'xml': 'xml'
+            };
+            return modeMap[ext] || 'text';
+        }
+        
+        function saveFile() {
+            if (!currentFile) {
+                alert('No file selected');
+                return;
+            }
+            
+            const content = editor.getValue();
+            fetch('/api/file', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    path: currentFile,
+                    content: content
+                })
+            })
+            .then(response => {
+                if (response.ok) {
+                    console.log('File saved successfully');
+                    // Refresh diff after save
+                    setTimeout(() => loadDiff(currentFile), 500);
+                } else {
+                    alert('Failed to save file');
+                }
+            })
+            .catch(err => console.error('Failed to save file:', err));
+        }
+        
+        function loadDiff(filepath) {
+            if (!filepath) return;
+            
+            document.querySelector('.loading').style.display = 'block';
+            document.getElementById('diffContainer').innerHTML = '';
+            
+            fetch(`/api/diff?path=${encodeURIComponent(filepath)}`)
+                .then(response => response.text())
+                .then(diff => {
+                    document.querySelector('.loading').style.display = 'none';
+                    displayDiff(diff);
+                })
+                .catch(err => {
+                    document.querySelector('.loading').style.display = 'none';
+                    console.error('Failed to load diff:', err);
+                });
+        }
+        
+        function displayDiff(diff) {
+            const container = document.getElementById('diffContainer');
+            container.innerHTML = '';
+            
+            if (!diff || diff.trim() === '') {
+                container.innerHTML = '<div style="color: #6b7280; padding: 20px;">No changes</div>';
+                return;
+            }
+            
+            const lines = diff.split('\n');
+            let html = '';
+            
+            lines.forEach(line => {
+                let className = 'context';
+                if (line.startsWith('+')) {
+                    className = 'added';
+                } else if (line.startsWith('-')) {
+                    className = 'removed';
+                } else if (line.startsWith('@@')) {
+                    html += `<div class="diff-header">${escapeHtml(line)}</div>`;
+                    return;
+                }
+                
+                html += `<div class="diff-line ${className}">${escapeHtml(line)}</div>`;
+            });
+            
+            container.innerHTML = html;
+        }
+        
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+        
+        function refreshDiff() {
+            if (currentFile) {
+                loadDiff(currentFile);
+            }
+        }
+        
+        function startFileWatching() {
+            if (diffEventSource) {
+                diffEventSource.close();
+            }
+            
+            diffEventSource = new EventSource('/api/sse/diff');
+            
+            diffEventSource.onmessage = function(event) {
+                const data = JSON.parse(event.data);
+                if (data.file === currentFile) {
+                    displayDiff(data.diff);
+                }
+                // Update file list if status changed
+                if (data.status) {
+                    loadFileList();
+                }
+            };
+            
+            diffEventSource.onerror = function(error) {
+                console.error('SSE error:', error);
+            };
+        }
+        
+        function stopFileWatching() {
+            if (diffEventSource) {
+                diffEventSource.close();
+                diffEventSource = null;
+            }
+        }
+        
+        // Resizer functionality
+        const resizer = document.getElementById('resizer');
+        const codeEditor = document.querySelector('.code-editor');
+        const diffViewer = document.querySelector('.diff-viewer');
+        let isResizing = false;
+        
+        resizer.addEventListener('mousedown', (e) => {
+            isResizing = true;
+            document.body.style.cursor = 'col-resize';
+        });
+        
+        document.addEventListener('mousemove', (e) => {
+            if (!isResizing) return;
+            
+            const containerWidth = document.querySelector('.editor-container').offsetWidth;
+            const newWidth = e.clientX - codeEditor.offsetLeft;
+            const percentage = (newWidth / containerWidth) * 100;
+            
+            if (percentage > 20 && percentage < 80) {
+                codeEditor.style.flex = `0 0 ${percentage}%`;
+                diffViewer.style.flex = `0 0 ${100 - percentage}%`;
+                editor.refresh();
+            }
+        });
+        
+        document.addEventListener('mouseup', () => {
+            isResizing = false;
+            document.body.style.cursor = 'default';
+        });
+        
+        // Auto-connect and load file list on page load
         window.onload = function() {
             setTimeout(connect, 500);
+            loadFileList();
+            
+            // Refresh file list periodically
+            setInterval(loadFileList, 5000);
         };
+        
+        // Keyboard shortcuts
+        document.addEventListener('keydown', (e) => {
+            // Cmd/Ctrl + S to save
+            if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+                e.preventDefault();
+                saveFile();
+            }
+        });
     </script>
 </body>
 </html>
